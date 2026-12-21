@@ -232,17 +232,11 @@ const router = createBrowserRouter([
         element: withSuspense(History),
       },
       {
-        path: "inbox",
-        element: withSuspense(RepInbox),
-      },
-      {
-        path: "inbox/:pingId",
-        element: withSuspense(RepPingDetail),
-      },
-      {
         path: "",
         element: <RepresentativeRoute />,
         children: [
+          { path: "inbox", element: withSuspense(RepInbox) },
+          { path: "inbox/:pingId", element: withSuspense(RepPingDetail) },
           { path: "follow-up", element: withSuspense(RepFollowUp) },
         ],
       },
@@ -320,15 +314,15 @@ const router = createBrowserRouter([
     children: [
       {
         path: 'profile',
-        element: withSuspense(AdminProfile),
+        element: <AdminRoute>{withSuspense(AdminProfile)}</AdminRoute>,
       },
       {
         path: 'account',
-        element: withSuspense(AdminAccount),
+        element: <AdminRoute>{withSuspense(AdminAccount)}</AdminRoute>,
       },
       {
         path: 'notification-settings',
-        element: withSuspense(AdminNotification),
+        element: <AdminRoute>{withSuspense(AdminNotification)}</AdminRoute>,
       },
       {
         path: "soundboard",
