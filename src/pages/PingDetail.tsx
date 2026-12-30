@@ -84,26 +84,29 @@ const PingDetail = () => {
     setWaves(wavesRef.current);
   }, []);
 
+  const updateWaveCount = useCallback(
+    (update: (count: number) => number) => {
+      if (!pingId) return;
+      const withCount = (counts: Ping["_count"]) =>
+        counts && { ...counts, waves: update(counts.waves) };
+      setPing((prev) => (prev ? { ...prev, _count: withCount(prev._count) } : prev));
+      const storedPing = usePingsStore.getState().pingsById[pingId];
+      if (storedPing) {
+        updatePingStore(pingId, { _count: withCount(storedPing._count) });
+      }
+    },
+    [pingId, updatePingStore],
+  );
+
   // A viewer's own wave arrives twice, from the API response and as a live event,
   // in either order. It is listed and counted once.
   const addNewWave = useCallback(
     (wave: Wave) => {
       const isNew = !wavesRef.current.some((item) => item.id === wave.id);
       updateWaves((prev) => upsertOnTop(prev, wave));
-      if (!isNew || !pingId) return;
-
-      const addToCount = (target: Ping): Ping["_count"] =>
-        target._count && {
-          ...target._count,
-          waves: target._count.waves + 1,
-        };
-      setPing((prev) => (prev ? { ...prev, _count: addToCount(prev) } : prev));
-      const storedPing = usePingsStore.getState().pingsById[pingId];
-      if (storedPing) {
-        updatePingStore(pingId, { _count: addToCount(storedPing) });
-      }
+      if (isNew) updateWaveCount((count) => count + 1);
     },
-    [pingId, updatePingStore, updateWaves],
+    [updateWaveCount, updateWaves],
   );
 
   const refreshWaves = useCallback(async () => {
@@ -112,11 +115,12 @@ const PingDetail = () => {
       const res = await waveService.getWavesForPing(pingId, { page: 1, limit: 10 });
       if (currentPingId.current !== pingId) return;
       updateWaves((prev) => mergeById(res.data, prev));
+      updateWaveCount((count) => Math.max(count, wavesRef.current.length));
       setWavesPage(1);
     } catch (err) {
       console.error("Failed to refresh waves:", err);
     }
-  }, [pingId, updateWaves]);
+  }, [pingId, updateWaveCount, updateWaves]);
 
   useEffect(() => {
     if (!pingId) return;
@@ -133,6 +137,11 @@ const PingDetail = () => {
         setPing(data);
         // Keep a lightweight fallback while full wave payload hydrates below.
         updateWaves((prev) => mergeById(prev, data.waves ?? []));
+        // Start from the server's count: a wave that landed while this was loading
+        // may already be in it.
+        updateWaveCount((count) =>
+          Math.max(data._count?.waves ?? count, wavesRef.current.length),
+        );
         for (const wave of data.waves ?? []) {
           if (wave.hasSurged === undefined) continue;
           const waveId = String(wave.id);
@@ -155,7 +164,7 @@ const PingDetail = () => {
         navigate(`/guest/feed/${pingId}`);
       })
       .finally(() => setIsLoading(false));
-  }, [pingId, navigate, updateWaves]);
+  }, [pingId, navigate, updateWaveCount, updateWaves]);
 
   useEffect(() => {
     if (!pingId) return;
