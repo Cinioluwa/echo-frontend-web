@@ -1,6 +1,15 @@
-import { useState, useEffect, useImperativeHandle, forwardRef } from "react";
+import { useState, useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 import { commentService } from "../../api/services";
 import type { Comment } from "../../api/types";
+import {
+    applyLoadedComments,
+    commentIds,
+    countComments,
+    hasComment,
+    removeReply,
+    upsertOnTop,
+    upsertReply,
+} from "../../utils/liveUpdates";
 import CommentItem from "./CommentItem";
 
 interface Props {
@@ -8,26 +17,31 @@ interface Props {
     targetId: string;
     onCommentDeleted?: (commentId: string | number, newTotal?: number) => void;
     onCommentsLoaded?: (totalCount: number, comments: Comment[]) => void;
+    onReplyAdded?: () => void;
 }
 
 export interface CommentsListHandle {
     refresh: (silent?: boolean) => void;
-    addComment: (comment: Comment) => void;
+    /** Adds a comment the viewer just posted. Returns false if it was already listed. */
+    addComment: (comment: Comment) => boolean;
+    /** Adds a live comment or reply. Returns false if it was already listed. */
+    addLiveComment: (comment: Comment, parentCommentId?: string | number) => boolean;
     removeComment: (commentId: string | number) => void;
     getCommentsCount: () => number;
 }
 
-const CommentsList = forwardRef<CommentsListHandle, Props>(({ targetType, targetId, onCommentDeleted, onCommentsLoaded }, ref) => {
+const CommentsList = forwardRef<CommentsListHandle, Props>(({ targetType, targetId, onCommentDeleted, onCommentsLoaded, onReplyAdded }, ref) => {
     const [comments, setComments] = useState<Comment[]>([]);
+    // Always the latest list, so two events landing before a render can't both
+    // count the same comment as new.
+    const commentsRef = useRef<Comment[]>([]);
     const [isLoading, setIsLoading] = useState(true);
     const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
     const [hasLoadError, setHasLoadError] = useState(false);
 
-    const calcTotalCount = (list: Comment[]) => {
-        return list.reduce((acc, c) => {
-            const repliesCount = c.replyCount ?? (Array.isArray(c.replies) ? c.replies.length : 0);
-            return acc + 1 + repliesCount;
-        }, 0);
+    const updateComments = (next: Comment[]) => {
+        commentsRef.current = next;
+        setComments(next);
     };
 
     const fetchComments = async (silent = false) => {
@@ -35,6 +49,7 @@ const CommentsList = forwardRef<CommentsListHandle, Props>(({ targetType, target
             setIsLoading(true);
         }
         setHasLoadError(false);
+        const idsAtRequest = commentIds(commentsRef.current);
 
         try {
             // Using the API endpoint structure: /pings/:pingId/comments or /waves/:waveId/comments
@@ -43,12 +58,11 @@ const CommentsList = forwardRef<CommentsListHandle, Props>(({ targetType, target
                 limit: 50,
             });
 
-            const loaded: Comment[] = response.data || [];
-            setComments(loaded);
+            const loaded = applyLoadedComments(response.data || [], commentsRef.current, idsAtRequest);
+            updateComments(loaded);
             setHasLoadedOnce(true);
 
-            const count = calcTotalCount(loaded);
-            onCommentsLoaded?.(count, loaded);
+            onCommentsLoaded?.(countComments(loaded), loaded);
         } catch (err) {
             console.error("Failed to fetch comments:", err);
             if (!silent && !hasLoadedOnce) {
@@ -69,20 +83,44 @@ const CommentsList = forwardRef<CommentsListHandle, Props>(({ targetType, target
     }, [targetType, targetId]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const handleDeleteComment = (commentId: string | number) => {
-        setComments((prev) => {
-            const next = prev.filter((c) => String(c.id) !== String(commentId));
-            const count = calcTotalCount(next);
-            onCommentDeleted?.(commentId, count);
-            return next;
-        });
+        const next = commentsRef.current.filter((c) => String(c.id) !== String(commentId));
+        updateComments(next);
+        onCommentDeleted?.(commentId, countComments(next));
+    };
+
+    const handleReplyAdded = (parentCommentId: string | number, reply: Comment) => {
+        const isNew = !hasComment(commentsRef.current, reply.id);
+        updateComments(upsertReply(commentsRef.current, parentCommentId, reply));
+        if (isNew) onReplyAdded?.();
+    };
+
+    const handleReplyDeleted = (parentCommentId: string | number, replyId: string | number) => {
+        const next = removeReply(commentsRef.current, parentCommentId, replyId);
+        updateComments(next);
+        onCommentDeleted?.(replyId, countComments(next));
     };
 
     // Expose refresh, optimistic-add, and optimistic-remove to parent
     useImperativeHandle(ref, () => ({
         refresh: (silent = true) => fetchComments(silent),
-        addComment: (comment: Comment) => setComments((prev) => [comment, ...prev]),
+        addComment: (comment: Comment) => {
+            const isNew = !hasComment(commentsRef.current, comment.id);
+            updateComments(upsertOnTop(commentsRef.current, comment));
+            return isNew;
+        },
+        addLiveComment: (comment: Comment, parentCommentId?: string | number) => {
+            // Keep the copy from the API response if there is one: it knows who posted.
+            if (hasComment(commentsRef.current, comment.id)) return false;
+            if (parentCommentId === undefined) {
+                updateComments(upsertOnTop(commentsRef.current, comment));
+                return true;
+            }
+            if (!hasComment(commentsRef.current, parentCommentId)) return false;
+            updateComments(upsertReply(commentsRef.current, parentCommentId, comment));
+            return true;
+        },
         removeComment: (commentId: string | number) => handleDeleteComment(commentId),
-        getCommentsCount: () => calcTotalCount(comments),
+        getCommentsCount: () => countComments(commentsRef.current),
     }));
 
     if (isLoading && !hasLoadedOnce) {
@@ -124,6 +162,8 @@ const CommentsList = forwardRef<CommentsListHandle, Props>(({ targetType, target
                     comment={comment}
                     onRefresh={() => fetchComments(true)}
                     onDelete={handleDeleteComment}
+                    onReplyAdded={handleReplyAdded}
+                    onReplyDeleted={handleReplyDeleted}
                     pingId={targetId}
                 />
             ))}

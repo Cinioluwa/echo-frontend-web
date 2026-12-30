@@ -4247,10 +4247,10 @@ On successful connection the server automatically joins the client to:
 
 | Event        | Payload              | Description                                        |
 | ------------ | -------------------- | -------------------------------------------------- |
-| `join:ping`  | `{ pingId: number }` | Subscribe to real-time updates for a specific ping |
-| `leave:ping` | `{ pingId: number }` | Unsubscribe from a specific ping's room            |
-| `join:wave`  | `{ waveId: number }` | Subscribe to real-time updates for a specific wave |
-| `leave:wave` | `{ waveId: number }` | Unsubscribe from a specific wave's room            |
+| `join:ping`  | `pingId` (number)    | Subscribe to real-time updates for a specific ping |
+| `leave:ping` | `pingId` (number)    | Unsubscribe from a specific ping's room            |
+| `join:wave`  | `waveId` (number)    | Subscribe to real-time updates for a specific wave |
+| `leave:wave` | `waveId` (number)    | Unsubscribe from a specific wave's room            |
 
 ### Server → Client Events
 
@@ -4395,6 +4395,22 @@ Emitted to `org:{organizationId}` and the relevant `ping:{pingId}` or `wave:{wav
   }
 }
 ```
+
+---
+
+#### `comment:reply:created`
+
+Emitted to `ping:{pingId}` when someone replies to a comment on that ping.
+
+```json
+{
+  "parentCommentId": 50,
+  "reply": { "id": 51, "content": "Agreed", "pingId": 5, "parentCommentId": 50 }
+}
+```
+
+> `isOwner` in live comments and replies describes the person who posted, not the
+> person receiving the event. Work it out again on the client.
 
 ---
 

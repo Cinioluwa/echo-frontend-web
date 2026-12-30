@@ -11,7 +11,9 @@ export const getSocketUrl = (url: string): string => {
 
 export const connectSocket = (token: string): Socket => {
   if (socket) {
-    if (socket.connected && (socket.auth as any)?.token === token) {
+    // `active` also covers a socket that is still connecting or reconnecting.
+    // Replacing it would drop every listener already attached to it.
+    if (socket.active && (socket.auth as any)?.token === token) {
       return socket;
     }
     socket.disconnect();

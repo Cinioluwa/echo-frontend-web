@@ -11,7 +11,7 @@
  * - MarkAsResolvedBar (ping author or admin only, when waves exist)
  * - CommentsPanel inline on mobile (desktop version lives in Layout right-aside)
  */
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { usePageTitle } from "../hooks/usePageTitle";
@@ -29,17 +29,13 @@ import WaveCard from "../components/WaveCard";
 import PingCard from "../components/PingCard";
 import OfficialResponseCard from "../components/OfficialResponseCard";
 import { getSocket } from "../api/socket";
+import { useSocketReconnect } from "../hooks/useSocketReconnect";
+import { mergeById, upsertOnTop } from "../utils/liveUpdates";
 import { getErrorMessage } from "../utils/networkUtils";
 import type { Ping, Wave, CategoryData } from "../api/types";
 import { ArrowLeft } from "lucide-react";
 import PingDetailSkeleton from "../components/skeletons/PingDetailSkeleton";
 import DeleteConfirmationModal from "../components/DeleteConfirmationModal";
-
-const mergeServerWaves = (serverWaves: Wave[], localWaves: Wave[]) => {
-  const serverIds = new Set(serverWaves.map((wave) => wave.id));
-  const localOnly = localWaves.filter((wave) => !serverIds.has(wave.id));
-  return [...serverWaves, ...localOnly];
-};
 
 // ─── PingDetail Page ─────────────────────────────────────────────────────────
 
@@ -66,6 +62,10 @@ const PingDetail = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error] = useState<string | null>(null);
   const [waves, setWaves] = useState<Wave[]>([]);
+  // Always the latest list, so a wave can be checked for before it is counted.
+  const wavesRef = useRef<Wave[]>([]);
+  // The ping on screen, so a slow response for the previous one is ignored.
+  const currentPingId = useRef(pingId);
   const [wavesPage, setWavesPage] = useState(1);
   const [categories, setCategories] = useState<Record<number, CategoryData>>(
     {},
@@ -79,18 +79,69 @@ const PingDetail = () => {
   // Update page title with the ping title when ping is loaded
   usePageTitle(ping?.title);
 
+  const updateWaves = useCallback((update: (prev: Wave[]) => Wave[]) => {
+    wavesRef.current = update(wavesRef.current);
+    setWaves(wavesRef.current);
+  }, []);
+
+  const updateWaveCount = useCallback(
+    (update: (count: number) => number) => {
+      if (!pingId) return;
+      const withCount = (counts: Ping["_count"]) =>
+        counts && { ...counts, waves: update(counts.waves) };
+      setPing((prev) => (prev ? { ...prev, _count: withCount(prev._count) } : prev));
+      const storedPing = usePingsStore.getState().pingsById[pingId];
+      if (storedPing) {
+        updatePingStore(pingId, { _count: withCount(storedPing._count) });
+      }
+    },
+    [pingId, updatePingStore],
+  );
+
+  // A viewer's own wave arrives twice, from the API response and as a live event,
+  // in either order. It is listed and counted once.
+  const addNewWave = useCallback(
+    (wave: Wave) => {
+      const isNew = !wavesRef.current.some((item) => item.id === wave.id);
+      updateWaves((prev) => upsertOnTop(prev, wave));
+      if (isNew) updateWaveCount((count) => count + 1);
+    },
+    [updateWaveCount, updateWaves],
+  );
+
+  const refreshWaves = useCallback(async () => {
+    if (!pingId) return;
+    try {
+      const res = await waveService.getWavesForPing(pingId, { page: 1, limit: 10 });
+      if (currentPingId.current !== pingId) return;
+      updateWaves((prev) => mergeById(res.data, prev));
+      updateWaveCount((count) => Math.max(count, wavesRef.current.length));
+      setWavesPage(1);
+    } catch (err) {
+      console.error("Failed to refresh waves:", err);
+    }
+  }, [pingId, updateWaveCount, updateWaves]);
+
   useEffect(() => {
     if (!pingId) return;
     setIsLoading(true);
+    currentPingId.current = pingId;
+    updateWaves(() => []);
     pingService
       .getPingById(pingId)
       .then((data) => {
+        if (currentPingId.current !== pingId) return;
         console.log("🔍 Ping fetched:", data);
         console.log("📂 Category:", data.category);
         console.log("🌊 Waves:", data.waves);
         setPing(data);
         // Keep a lightweight fallback while full wave payload hydrates below.
-        setWaves(data.waves ?? []);
+        updateWaves((prev) => mergeById(prev, data.waves ?? []));
+        // Start from the server's count: a wave that landed while this was loading
+        // may already be in it.
+        updateWaveCount((count) =>
+          Math.max(data._count?.waves ?? count, wavesRef.current.length),
+        );
         for (const wave of data.waves ?? []) {
           if (wave.hasSurged === undefined) continue;
           const waveId = String(wave.id);
@@ -113,7 +164,7 @@ const PingDetail = () => {
         navigate(`/guest/feed/${pingId}`);
       })
       .finally(() => setIsLoading(false));
-  }, [pingId, navigate]);
+  }, [pingId, navigate, updateWaveCount, updateWaves]);
 
   useEffect(() => {
     if (!pingId) return;
@@ -123,7 +174,7 @@ const PingDetail = () => {
       .getWavesForPing(pingId, { page: 1, limit: 10 })
       .then((res) => {
         if (!isCancelled) {
-          setWaves((prev) => mergeServerWaves(res.data, prev));
+          updateWaves((prev) => mergeById(res.data, prev));
           for (const wave of res.data) {
             if (wave.hasSurged === undefined) continue;
             const waveId = String(wave.id);
@@ -143,7 +194,7 @@ const PingDetail = () => {
     return () => {
       isCancelled = true;
     };
-  }, [pingId]);
+  }, [pingId, updateWaves]);
 
   // Fetch categories for category name lookup
   useEffect(() => {
@@ -186,7 +237,7 @@ const PingDetail = () => {
         useSurgeStore.getState().removeSurge("wave", waveId);
       }
     }
-    setWaves((prev) => [...prev, ...res.data]);
+    updateWaves((prev) => mergeById(prev, res.data));
     setWavesPage(nextPage);
   };
 
@@ -197,32 +248,54 @@ const PingDetail = () => {
     const socket = getSocket();
     if (!socket) return;
 
-    // Subscribe to ping room
-    socket.emit("join:ping", { pingId: Number(pingId) });
+    // Comments are only sent to the ping's room. The server forgets rooms when a
+    // connection drops, so join again on every connect. The server expects the
+    // id itself, not an object.
+    const roomId = Number(pingId);
+    const joinRoom = () => socket.emit("join:ping", roomId);
+    if (socket.connected) joinRoom();
+    socket.on("connect", joinRoom);
 
     // Listen for surge updates on this ping
-    socket.on("ping:surgeUpdate", ({ pingId: id, surgeCount }) => {
+    const handlePingSurge = ({ pingId: id, surgeCount }: { pingId: number | string; surgeCount: number }) => {
       setPing((prev) =>
         prev && prev.id === Number(id) ? { ...prev, surgeCount } : prev,
       );
       usePingsStore.getState().updatePing(String(id), { surgeCount });
-    });
+    };
 
     // Listen for surge updates on waves
-    socket.on("wave:surgeUpdate", ({ waveId, surgeCount }) => {
-      setWaves((prev) =>
+    const handleWaveSurge = ({ waveId, surgeCount }: { waveId: number | string; surgeCount: number }) => {
+      updateWaves((prev) =>
         prev.map((wave) =>
           wave.id === Number(waveId) ? { ...wave, surgeCount } : wave,
         ),
       );
-    });
+    };
+
+    // New waves go to everyone who can see the ping, so pick out this page's
+    const handleWaveCreated = (wave: Wave & { pingId: number }) => {
+      if (Number(wave.pingId) !== roomId) return;
+      // Keep the copy from the API response if there is one
+      if (wavesRef.current.some((item) => item.id === wave.id)) return;
+      addNewWave(wave);
+    };
+
+    socket.on("ping:surgeUpdate", handlePingSurge);
+    socket.on("wave:surgeUpdate", handleWaveSurge);
+    socket.on("wave:created", handleWaveCreated);
 
     return () => {
-      socket.off("ping:surgeUpdate");
-      socket.off("wave:surgeUpdate");
-      socket.emit("leave:ping", { pingId: Number(pingId) });
+      // Pass the handlers: without one, off() also removes Layout's listener
+      socket.off("connect", joinRoom);
+      socket.off("ping:surgeUpdate", handlePingSurge);
+      socket.off("wave:surgeUpdate", handleWaveSurge);
+      socket.off("wave:created", handleWaveCreated);
+      if (socket.connected) socket.emit("leave:ping", roomId);
     };
-  }, [pingId]);
+  }, [pingId, addNewWave, updateWaves]);
+
+  useSocketReconnect(refreshWaves);
 
   const handleDeleteWave = (waveId: number) => {
     setDeleteError(null);
@@ -244,7 +317,7 @@ const PingDetail = () => {
     if (target.type === "Wave") {
       try {
         await waveService.deleteWave(String(target.id));
-        setWaves((prev) => prev.filter((w) => w.id !== target.id));
+        updateWaves((prev) => prev.filter((w) => w.id !== target.id));
         if (pingId) {
           const curPing = usePingsStore.getState().pingsById[pingId];
           if (curPing?._count) {
@@ -376,17 +449,8 @@ const PingDetail = () => {
         pingCreatedAt={displayPing.createdAt}
         onWaveProposed={(createdWave) => {
           // Show new wave instantly, then hydrate from server without dropping optimistic data.
-          setWaves((prev) => [createdWave, ...prev.filter((wave) => wave.id !== createdWave.id)]);
-          setWavesPage(1);
-
-          if (!pingId) return;
-          waveService
-            .getWavesForPing(pingId, { page: 1, limit: 10 })
-            .then((res) => {
-              setWaves((prev) => mergeServerWaves(res.data, prev));
-              setWavesPage(1);
-            })
-            .catch((err) => console.error("Failed to refresh waves:", err));
+          addNewWave(createdWave);
+          void refreshWaves();
         }}
       />
 
@@ -425,7 +489,7 @@ const PingDetail = () => {
                 wave={wave}
                 isOwner={waveIsOwner}
                 onSurgeCountChange={(waveId, surgeCount) => {
-                  setWaves((prev) =>
+                  updateWaves((prev) =>
                     prev.map((item) =>
                       item.id === waveId ? { ...item, surgeCount } : item,
                     ),
