@@ -6,10 +6,14 @@
  * On desktop: rendered in the right-aside slot of Layout.tsx.
  * On mobile: rendered inline below the wave list in PingDetail.
  */
-import { useRef, useState, useEffect } from "react";
+import { useCallback, useRef, useState, useEffect } from "react";
 import { CommentsList, CommentInput } from "./Comments";
 import type { CommentsListHandle } from "./Comments/CommentsList";
-import { usePingsStore } from "../stores";
+import type { Comment } from "../api/types";
+import { getSocket } from "../api/socket";
+import { useSocketReconnect } from "../hooks/useSocketReconnect";
+import { useAuthStore, usePingsStore } from "../stores";
+import { toViewerComment } from "../utils/liveUpdates";
 
 interface Props {
   pingId: string;
@@ -32,22 +36,84 @@ const CommentsPanel = ({
   const panelRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [commentsCount, setCommentsCount] = useState(initialCount);
+  const commentsCountRef = useRef(initialCount);
   const updatePing = usePingsStore((state) => state.updatePing);
+
+  const showCount = useCallback((count: number) => {
+    commentsCountRef.current = count;
+    setCommentsCount(count);
+  }, []);
+
+  // Shows the count here and on the ping card. The desktop panel stays mounted
+  // under the mobile drawer, so both hear every live comment: the store gets the
+  // resulting total rather than "+1" to keep it from being counted twice.
+  const shareCount = useCallback(
+    (count: number) => {
+      showCount(count);
+
+      const currentPing = usePingsStore.getState().pingsById[pingId];
+      if (!currentPing) return;
+
+      updatePing(pingId, {
+        _count: {
+          ...(currentPing._count || { waves: 0, surges: 0, comments: 0 }),
+          comments: count,
+        },
+      });
+    },
+    [pingId, showCount, updatePing],
+  );
 
   // Update count when comments list is ready
   useEffect(() => {
     const timer = setTimeout(() => {
-      setCommentsCount(prev => Math.max(prev, commentsListRef.current?.getCommentsCount() ?? 0));
+      showCount(Math.max(commentsCountRef.current, commentsListRef.current?.getCommentsCount() ?? 0));
     }, 100); // Small delay to let CommentsList load first
 
     return () => clearTimeout(timer);
-  }, [pingId]);
+  }, [pingId, showCount]);
 
   useEffect(() => {
       if (initialCount > commentsCount) {
-          setCommentsCount(initialCount);
+          showCount(initialCount);
       }
-  }, [initialCount, commentsCount]);
+  }, [initialCount, commentsCount, showCount]);
+
+  // ── Live comments ─────────────────────────────────────────────────────────
+  // PingDetail joins the ping's room; this listens for what the room sends.
+  useEffect(() => {
+    const socket = getSocket();
+    if (!socket) return;
+
+    const addLive = (comment: Comment, parentCommentId?: string | number) => {
+      if (String(comment.pingId) !== pingId) return;
+      const viewerId = useAuthStore.getState().user?.id;
+      const isNew = commentsListRef.current?.addLiveComment(
+        toViewerComment(comment, viewerId),
+        parentCommentId,
+      );
+      if (isNew) shareCount(commentsCountRef.current + 1);
+    };
+
+    const handleCommentCreated = (comment: Comment) => addLive(comment);
+    const handleReplyCreated = ({
+      parentCommentId,
+      reply,
+    }: {
+      parentCommentId: number;
+      reply: Comment;
+    }) => addLive(reply, parentCommentId);
+
+    socket.on("comment:created", handleCommentCreated);
+    socket.on("comment:reply:created", handleReplyCreated);
+
+    return () => {
+      socket.off("comment:created", handleCommentCreated);
+      socket.off("comment:reply:created", handleReplyCreated);
+    };
+  }, [pingId, shareCount]);
+
+  useSocketReconnect(() => commentsListRef.current?.refresh(true));
 
   // Prevent outer page scrolling when there's nothing to scroll in the comment section
   useEffect(() => {
@@ -71,49 +137,18 @@ const CommentsPanel = ({
     };
   }, []);
 
-  const handleCommentAdded = (comment: import("../api/types").Comment) => {
-    // Optimistic prepend — no refetch, no loading flash
-    commentsListRef.current?.addComment(comment);
-    setCommentsCount((prev) => prev + 1);
-
-    const currentPing = usePingsStore.getState().pingsById[pingId];
-    if (!currentPing) return;
-
-    const currentComments = currentPing._count?.comments ?? 0;
-    updatePing(pingId, {
-      _count: {
-        ...(currentPing._count || { waves: 0, surges: 0, comments: 0 }),
-        comments: currentComments + 1,
-      },
-    });
+  const handleCommentAdded = (comment: Comment) => {
+    // No refetch, no loading flash. Not new if its live event got here first.
+    const isNew = commentsListRef.current?.addComment(comment);
+    if (isNew) shareCount(commentsCountRef.current + 1);
   };
 
-  const handleCommentsLoaded = (count: number) => {
-    setCommentsCount(count);
-    const currentPing = usePingsStore.getState().pingsById[pingId];
-    if (currentPing) {
-      updatePing(pingId, {
-        _count: {
-          ...(currentPing._count || { waves: 0, surges: 0, comments: 0 }),
-          comments: count,
-        },
-      });
-    }
-  };
+  const handleReplyAdded = () => shareCount(commentsCountRef.current + 1);
+
+  const handleCommentsLoaded = (count: number) => shareCount(count);
 
   const handleCommentDeleted = (_commentId: string | number, newTotal?: number) => {
-    const updated = typeof newTotal === "number" ? newTotal : Math.max(0, commentsCount - 1);
-    setCommentsCount(updated);
-
-    const currentPing = usePingsStore.getState().pingsById[pingId];
-    if (!currentPing) return;
-
-    updatePing(pingId, {
-      _count: {
-        ...(currentPing._count || { waves: 0, surges: 0, comments: 0 }),
-        comments: updated,
-      },
-    });
+    shareCount(newTotal ?? Math.max(0, commentsCountRef.current - 1));
   };
 
   return (
@@ -156,6 +191,7 @@ const CommentsPanel = ({
           targetId={pingId}
           onCommentDeleted={handleCommentDeleted}
           onCommentsLoaded={handleCommentsLoaded}
+          onReplyAdded={handleReplyAdded}
         />
       </div>
 

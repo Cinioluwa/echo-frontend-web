@@ -16,7 +16,15 @@ interface Props {
     comment: Comment;
     onRefresh?: () => void;
     onDelete?: (commentId: string | number) => void;
+    onReplyAdded?: (parentCommentId: string | number, reply: Comment) => void;
+    onReplyDeleted?: (parentCommentId: string | number, replyId: string | number) => void;
     pingId: string;
+}
+
+// A reply being posted, with the replies that were showing when it was sent.
+interface PendingReply {
+    reply: Comment;
+    shownReplies: Comment[];
 }
 
 // ─── Helper Functions (Module-level for performance) ───────────────────────
@@ -59,7 +67,7 @@ const getAuthorName = (comment: Comment) => {
 
 // ─── CommentItem Component ──────────────────────────────────────────────────
 
-const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props) => {
+const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, onReplyAdded, onReplyDeleted, pingId }: Props) => {
     const { user } = useAuthStore();
     const [localSurgeCount, setLocalSurgeCount] = useState<number>(
         comment.surgeCount ?? 0
@@ -67,14 +75,11 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
     const [localHasSurged, setLocalHasSurged] = useState<boolean>(
         comment.hasSurged ?? false
     );
-    const [localReplyCount, setLocalReplyCount] = useState<number>(
-        comment.replyCount ?? 0,
-    );
     const [isToggling, setIsToggling] = useState(false);
     const [isDeleting, setIsDeleting] = useState(false);
     const [showDeleteModal, setShowDeleteModal] = useState(false);
     const [isRepliesExpanded, setIsRepliesExpanded] = useState(false);
-    const [replies, setReplies] = useState<Comment[]>([]);
+    const [pendingReply, setPendingReply] = useState<PendingReply | null>(null);
     const [replyInput, setReplyInput] = useState("");
     const [isPostingReply, setIsPostingReply] = useState(false);
     const [actionError, setActionError] = useState<string | null>(null);
@@ -90,6 +95,13 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
     const canEdit = isOwner && !comment.isAnonymous && isEditable;
     const canDelete = isOwner;
     const authorName = getAuthorName(comment);
+
+    // The live event for the viewer's own reply can beat the API response, so the
+    // list stays as it was until the response replaces the pending copy.
+    const replies = pendingReply
+        ? [...pendingReply.shownReplies, pendingReply.reply]
+        : comment.replies ?? [];
+    const replyCount = pendingReply ? replies.length : comment.replyCount ?? replies.length;
 
     const [isEditing, setIsEditing] = useState(false);
     const [editInput, setEditInput] = useState(comment.content);
@@ -177,8 +189,7 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
     };
 
     const handleDeleteReply = (replyId: string | number) => {
-        setReplies((prev) => prev.filter((r) => String(r.id) !== String(replyId)));
-        setLocalReplyCount((prev) => Math.max(0, prev - 1));
+        onReplyDeleted?.(comment.id, replyId);
     };
 
     const handleShowDeleteModal = () => {
@@ -190,14 +201,8 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
     };
 
     const handleToggleReplies = () => {
-        if (isRepliesExpanded) {
-            setIsRepliesExpanded(false);
-            return;
-        }
-
-        // Expand replies section - replies already loaded from initial comment fetch
-        setIsRepliesExpanded(true);
-        setReplies(comment.replies || []);
+        // Replies are already part of the comment, so there is nothing to fetch
+        setIsRepliesExpanded((prev) => !prev);
     };
 
     const handlePostReply = async () => {
@@ -207,25 +212,25 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
         const tempId = `temp-reply-${Date.now()}`;
         setActionError(null);
         setIsPostingReply(true);
-        let optimisticReply: Comment | null = null;
         try {
             const preferences = await userService.getMyPreferences();
             const isAnonymous = preferences.commentAnonymously ?? false;
 
-            optimisticReply = {
-                id: tempId,
-                content: trimmedReply,
-                author: isAnonymous ? null : user ?? null,
-                createdAt: new Date().toISOString(),
-                isOwner: true,
-                hasSurged: false,
-                surgeCount: 0,
-                isAnonymous,
-                replyCount: 0,
-            };
-            setReplies((prev) => [...prev, optimisticReply!]);
+            setPendingReply({
+                reply: {
+                    id: tempId,
+                    content: trimmedReply,
+                    author: isAnonymous ? null : user ?? null,
+                    createdAt: new Date().toISOString(),
+                    isOwner: true,
+                    hasSurged: false,
+                    surgeCount: 0,
+                    isAnonymous,
+                    replyCount: 0,
+                },
+                shownReplies: comment.replies ?? [],
+            });
             setReplyInput("");
-            setLocalReplyCount((prev) => prev + 1);
 
             const newReply = await commentService.replyToPingComment(
                 pingId,
@@ -234,18 +239,13 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
                 isAnonymous
             );
 
-            setReplies((prev) =>
-                prev.map((reply) => (reply.id === tempId ? newReply : reply)),
-            );
+            onReplyAdded?.(comment.id, newReply);
         } catch (err) {
-            if (optimisticReply) {
-                setReplies((prev) => prev.filter((reply) => reply.id !== tempId));
-                setReplyInput(trimmedReply);
-                setLocalReplyCount((prev) => Math.max(prev - 1, 0));
-            }
+            setReplyInput(trimmedReply);
             setActionError(getErrorMessage(err));
             console.error("Error posting reply:", err);
         } finally {
+            setPendingReply(null);
             setIsPostingReply(false);
         }
     };
@@ -359,7 +359,7 @@ const CommentItem = ({ comment, onRefresh: _onRefresh, onDelete, pingId }: Props
                                     data-node-id="4923:13613"
                                 >
                                     <img src="/assets/icon/comment.svg" alt="Comment icon" className="w-[7.5px] h-3 shrink-0" style={{ filter: 'brightness(0)' }} />
-                                    <span>{localReplyCount}</span>
+                                    <span>{replyCount}</span>
                                 </button>
                             </div>
 
